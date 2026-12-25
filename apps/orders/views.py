@@ -1,3 +1,5 @@
+from decimal import ROUND_UP, Decimal
+
 from rest_framework import viewsets, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -5,6 +7,9 @@ from django.db import transaction
 from .models import Order
 from .serializers import OrderSerializer
 from apps.catalog.models import Service
+from apps.users.models import User
+
+TIYIN = Decimal('0.01')
 
 class OrderViewSet(viewsets.ModelViewSet):
     serializer_class = OrderSerializer
@@ -26,7 +31,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             quantity = int(quantity)
             if quantity <= 0:
                 raise ValueError
-        except ValueError:
+        except (TypeError, ValueError):
             return Response({"error": "Quantity must be a positive integer"}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
@@ -38,16 +43,17 @@ class OrderViewSet(viewsets.ModelViewSet):
             return Response({"error": f"Quantity must be between {service.min} and {service.max}"}, status=status.HTTP_400_BAD_REQUEST)
 
         # Narxni hisoblash (misol uchun oddiy formula)
-        total_price = float(quantity / 1000) * float(service.price)
+        # Yuqoriga yaxlitlanadi, aks holda juda kichik buyurtma 0 so'mga tushib qoladi
+        total_price = (Decimal(quantity) * Decimal(str(service.price)) / 1000).quantize(TIYIN, rounding=ROUND_UP)
 
         with transaction.atomic():
-            user = self.request.user
-            # Soft balans tekshiruvi
+            # Qator qulflanadi: parallel buyurtmalar bitta balansni ikki marta sarflay olmaydi
+            user = User.objects.select_for_update().get(pk=request.user.pk)
             if user.balance < total_price:
                 return Response({"error": "Insufficient balance"}, status=status.HTTP_400_BAD_REQUEST)
 
             user.balance -= total_price
-            user.save()
+            user.save(update_fields=['balance', 'updated_at'])
 
             order = Order.objects.create(
                 user=user,
@@ -68,23 +74,24 @@ class OrderCancelView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request, pk):
-        try:
-            order = Order.objects.get(pk=pk, user=request.user)
-        except Order.DoesNotExist:
-            return Response({"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
-
-        if order.status not in ['pending', 'processing', 'in_progress']:
-            return Response({"error": "Order cannot be canceled"}, status=status.HTTP_400_BAD_REQUEST)
-
         with transaction.atomic():
+            # Holat qulf ostida tekshiriladi: parallel bekor qilish pulni ikki marta qaytarmaydi
+            try:
+                order = Order.objects.select_for_update().get(pk=pk, user=request.user)
+            except (Order.DoesNotExist, ValueError):
+                return Response({"error": "Order not found"}, status=status.HTTP_404_NOT_FOUND)
+
+            if order.status not in ['pending', 'processing', 'in_progress']:
+                return Response({"error": "Order cannot be canceled"}, status=status.HTTP_400_BAD_REQUEST)
+
             order.status = 'canceled'
             order.refunded_amount = order.total_price
-            order.save()
+            order.save(update_fields=['status', 'refunded_amount', 'updated_at'])
 
             # Pulni qaytarish
-            user = order.user
-            user.balance += order.total_price
-            user.save()
+            user = User.objects.select_for_update().get(pk=order.user_id)
+            user.balance += Decimal(str(order.total_price)).quantize(TIYIN)
+            user.save(update_fields=['balance', 'updated_at'])
 
         return Response({
             "success": True,
